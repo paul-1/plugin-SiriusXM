@@ -3,7 +3,7 @@ name: Release
 on:
   push:
     tags:
-      - 'v*'
+      - 'v[0-9]+.[0-9]+.[0-9]+'
 
 jobs:
   release:
@@ -13,7 +13,8 @@ jobs:
     - name: Checkout Repository
       uses: actions/checkout@v4
       with:
-         ref: main
+         ref: ${{ github.ref }}
+         fetch-depth: 0
 
     - name: Install dependencies
       run: |

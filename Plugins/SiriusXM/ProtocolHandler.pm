@@ -12,10 +12,10 @@ use Slim::Utils::Cache;
 use Slim::Utils::Timers;
 use Slim::Networking::SimpleAsyncHTTP;
 use Slim::Player::Playlist;
-use Scalar::Util qw(refaddr);
+use Scalar::Util qw(refaddr blessed);
 use Time::HiRes qw(time);
 use JSON::XS;
-use Data::Dumper;
+#use Data::Dumper;
 use Date::Parse;
 
 use Plugins::SiriusXM::API;
@@ -33,6 +33,7 @@ my %playerStates = ();
 
 # Global hash to track metadata by channel ID
 my %channelMetadata = ();
+my $lastChannelInfoFetch = 0;
 
 sub new {
     my $class = shift;
@@ -61,14 +62,10 @@ sub isRepeatingStream { 0 }
 sub canDoAction {
     my ( $class, $client, $url, $action ) = @_;
 
-    # "stop" seems to be called when a user pressed FWD...
-	 if ( $action eq 'stop' ) {
-        return 0;
-    }
-    elsif ( $action eq 'rew' ) {
-        return 0;
-    }
+    $log->debug("canDoAction action=$action url=$url");
 
+    # SXM live streams can't be restarted or rewound, but must not block
+    # skipping to another track.
     return 1;
 }
 
@@ -83,6 +80,59 @@ sub initPlayerEvents {
         \&onPlayerEvent,
         [['play', 'pause', 'stop', 'playlist']]
     );
+
+    Slim::Utils::Timers::killTimers($class, \&_playlistRepairTimer);
+    Slim::Utils::Timers::setTimer($class, Time::HiRes::time() + 30, \&_playlistRepairTimer);
+}
+
+# Playlist entries can end up holding the proxy http URL instead of sxm:<channel>
+# (typically the last played track, e.g. after a restart). Rewrite them back to sxm: URLs.
+sub _repairPlaylist {
+    my ($class, $client) = @_;
+    return 0 unless $client;
+
+    my $playlist = Slim::Player::Playlist::playList($client);
+    return 0 unless $playlist && ref $playlist eq 'ARRAY';
+
+    # Leave the entry being played/streamed alone, it is handled in onPlayerEvent
+    my %skip;
+    if ($client->isPlaying()) {
+        $skip{Slim::Player::Source::playingSongIndex($client)} = 1;
+        $skip{Slim::Player::Source::streamingSongIndex($client)} = 1;
+    }
+
+    my $fixed = 0;
+    for my $i (0 .. $#$playlist) {
+        next if $skip{$i};
+        my $entry = $playlist->[$i];
+        next unless defined $entry;
+
+        # Entries are either URL strings or Track objects (LMS back-patches objects into the list)
+        my $entryUrl = blessed($entry) ? ($entry->can('url') ? $entry->url : undef) : (ref $entry ? undef : $entry);
+        next unless defined $entryUrl;
+
+        if ($entryUrl =~ m{^http://localhost:\d+/([\w-]+)\.m3u8$}) {
+            $log->debug("Playlist entry $i: replacing $entryUrl with sxm:$1");
+            $playlist->[$i] = "sxm:$1";
+            $fixed++;
+        }
+    }
+
+    $log->info("Restored $fixed sxm: playlist entr" . ($fixed == 1 ? 'y' : 'ies') . " for " . $client->id) if $fixed;
+    return $fixed;
+}
+
+# Periodically make sure playlists reference sxm: URLs
+sub _playlistRepairTimer {
+    my $class = shift;
+
+    for my $client (Slim::Player::Client::clients()) {
+        next unless $client && $client->id eq _syncMasterClient($client)->id;
+        eval { $class->_repairPlaylist($client) };
+        $log->error("Playlist repair failed for " . $client->id . ": $@") if $@;
+    }
+
+    Slim::Utils::Timers::setTimer($class, Time::HiRes::time() + 300, \&_playlistRepairTimer);
 }
 
 # Clean up player event subscriptions and timers
@@ -93,6 +143,7 @@ sub cleanupPlayerEvents {
     
     # Unsubscribe from player events
     Slim::Control::Request::unsubscribe(\&onPlayerEvent);
+    Slim::Utils::Timers::killTimers($class, \&_playlistRepairTimer);
     
     # Stop all active metadata timers
     for my $clientId (keys %playerStates) {
@@ -112,12 +163,41 @@ sub cleanupPlayerEvents {
     %channelMetadata = ();
 }
 
+#Call this in init if there is bad data in the database (Not currently called)
+sub purgeTrackCache {
+    my $class = shift;
+    my $port  = $prefs->get('port') || '9999';
+    my $dbh   = Slim::Schema->dbh;
+
+    my $rows = $dbh->do(
+        "DELETE FROM tracks WHERE url LIKE 'sxm:%' OR url LIKE ?",
+        undef, "http://localhost:$port/%.m3u8"
+    );
+    $log->info("Purged " . ($rows + 0) . " SXM track row(s) from library.db");
+}
+
 sub _syncMasterClient {
     my ($client) = @_;
     return unless $client;
 
     my $master = eval { $client->master };
     return ($master && $master->id) ? $master : $client;
+}
+
+# Log the full playlist for a client (index, url, title)
+sub _logPlaylist {
+    my ($client, $label) = @_;
+    return unless $client && main::DEBUGLOG && $log->is_debug;
+
+    my $count = Slim::Player::Playlist::count($client) || 0;
+    my @lines;
+    for my $i (0 .. $count - 1) {
+        my $t = Slim::Player::Playlist::track($client, $i);
+        my $u = $t ? $t->url : 'undef';
+        my $title = ($t && $t->can('title')) ? ($t->title // '') : '';
+        push @lines, sprintf("  [%d] %s %s", $i, $u, $title ? "($title)" : '');
+    }
+    $log->debug("$label: playlist for " . $client->id . " has $count item(s):\n" . join("\n", @lines));
 }
 
 # Player event callback handler
@@ -131,20 +211,90 @@ sub onPlayerEvent {
 
     my $command = $request->getRequest(0) || return;
     my $subcommand = $request->getRequest(1) || '';
-     
-    return unless $client;
     
+    # Print the current playlist content.
+    if ($command eq 'playlist') {
+        # Log what was added/loaded, independent of whether SXM is currently playing
+        my $params = $request->getParamsCopy() || {};
+        $log->debug("playlist event sub='$subcommand' client=" . $realClient->id
+            . " params=" . join(', ', map { "$_=" . (defined $params->{$_} ? $params->{$_} : 'undef') } sort keys %$params));
+
+        if ($subcommand =~ /^(?:add|addtracks|insert|insertlist|load|loadtracks)$/) {
+            $log->info("Playlist add/load: "
+                . ($params->{_item} // $params->{_path} // $params->{_what} // 'see params above'));
+        }
+
+        if ($subcommand eq 'load_done') {
+            _logPlaylist($realClient, 'load_done');
+        }
+        elsif ($subcommand =~ /^(?:add|addtracks|delete|move|clear)$/) {
+            # Playlist may not be fully populated yet, so defer slightly
+            Slim::Utils::Timers::setTimer($realClient, time() + 0.5, sub {
+                _logPlaylist(shift, "after $subcommand");
+            });
+        }
+    }
+
+    # Keep playlist entries pointing at sxm: URLs rather than the proxy http URL
+    __PACKAGE__->_repairPlaylist($realClient) if $command eq 'stop' || $command eq 'play'
+        || ($command eq 'playlist' && $subcommand =~ /^(?:load_done|loadtracks|load|newsong|stop|jump)$/);
+
     my $clientId = $realClient->id();
     my $song = $realClient->playingSong();
     my $url = $song ? $song->currentTrack()->url() : '';
- 
     my $port = $prefs->get('port');
-   
+
+    my $is_sxm = ($url =~ /^sxm:/ || $url =~ m{^http://localhost:$port\b/[\w-]+\.m3u8$}) ? 1 : 0;
+
+    # If we've moved off SXM, stop SXM metadata/timer state for this client.
+    if (!$is_sxm) {
+        _stopMetadataTimer($realClient) if exists $playerStates{$clientId};
+        return;
+    }
+
+    $log->debug("Player event '$command:$subcommand' for client $clientId, URL:$url" );
+
     # Only handle SiriusXM streams (both sxm: and converted HTTP URLs)
     return unless $url =~ /^sxm:/ || $url =~ m{^http://localhost:$port\b/[\w-]+\.m3u8$};
 
     $log->debug("Player event '$command:$subcommand' for client $clientId, URL:$url" );
 #    $log->debug(Dumper($request));
+    
+    if ($command eq 'playlist' && $subcommand eq 'jump') {
+        my $jump_index = $request->getParam('_index');
+        $jump_index = '' unless defined $jump_index;
+
+        my $count = Slim::Player::Playlist::count($realClient);
+        my $idx   = Slim::Player::Source::streamingSongIndex($realClient);
+        my @urls  = map {
+            my $t = Slim::Player::Playlist::track($realClient, $_);
+            "$_=" . ($t ? $t->url : 'undef');
+        } (0 .. $count - 1);
+        $log->debug("playlist:jump count=$count idx=$idx tracks: " . join(', ', @urls));
+
+        my $playing   = Slim::Player::Source::playingSongIndex($realClient);
+        my $streaming = Slim::Player::Source::streamingSongIndex($realClient);
+        $log->debug("playlist:jump index='$jump_index' playingIdx=$playing streamingIdx=$streaming");
+
+        Slim::Utils::Timers::setTimer($realClient, time() + 0.5, sub {
+            my $c = shift || return;
+            my $idx   = Slim::Player::Source::streamingSongIndex($c);
+            my $track = Slim::Player::Playlist::track($c, $idx);
+            my $url   = $track ? $track->url : '';
+            my $port  = $prefs->get('port');
+            my $is_sxm = ($url =~ /^sxm:/ || $url =~ m{^http://localhost:$port\b/[\w-]+\.m3u8$}) ? 1 : 0;
+
+            $log->debug("post-jump streamingIdx=$idx url=$url is_sxm=$is_sxm");
+
+            if ($is_sxm && $c->isPlaying()) {
+                _startMetadataTimer($c, $url);
+            } else {
+                _stopMetadataTimer($c);
+            }
+        });
+        return;
+    }
+
 
     if ($song) {
         my $handler = $song->currentTrackHandler();
@@ -187,7 +337,7 @@ sub onPlayerEvent {
         }
 
         $log->debug("No current player state, configuring");
-        my $channel_info = __PACKAGE__->getChannelInfoFromUrl($url);
+        my $channel_info = __PACKAGE__->getChannelInfoFromUrl($url, $realClient);
         # Initialize player state
         $playerStates{$clientId} = {
             url => $url,
@@ -220,7 +370,7 @@ sub _startMetadataTimer {
     _stopMetadataTimer($client);
     
     # Get channel info for xmplaylist integration
-    my $channel_info = __PACKAGE__->getChannelInfoFromUrl($url);
+    my $channel_info = __PACKAGE__->getChannelInfoFromUrl($url, $client);
     return unless $channel_info && $channel_info->{xmplaylist_name};
     
     $log->info("Starting metadata timer for client $clientId, channel: " . $channel_info->{name});
@@ -256,6 +406,9 @@ sub _stopMetadataTimer {
             Slim::Utils::Timers::killTimers($client, \&_onMetadataTimer);
         }
         
+        my $chan = __PACKAGE__->_extractChannelIdFromUrl($playerStates{$clientId}->{url});
+        __PACKAGE__->_resetChannelMetadata($chan, $client);
+
         # Clean up state
         delete $playerStates{$clientId};
     }
@@ -472,6 +625,14 @@ sub _updateClientMetadata {
             $client->currentPlaylistUpdateTime(Time::HiRes::time());
             Slim::Control::Request::notifyFromArray($client, ['playlist', 'newsong']);
         }
+    } else {
+        my $song = $client->playingSong();
+        my $channel_id = $song ? __PACKAGE__->_extractChannelIdFromUrl($song->currentTrack()->url()) : undef;
+        if ($channel_id) {
+            __PACKAGE__->_resetChannelMetadata($channel_id, $client);
+            $client->currentPlaylistUpdateTime(Time::HiRes::time());
+            Slim::Control::Request::notifyFromArray($client, ['playlist', 'newsong']);
+        }
     }
 }
 
@@ -567,7 +728,7 @@ sub sxmToHttpUrl {
 
 # Extract channel information from the URL for metadata access
 sub getChannelInfoFromUrl {
-    my ($class, $url) = @_;
+    my ($class, $url, $client) = @_;
     
     # Use the consolidated channel ID extraction function
     my $channel_id = $class->_extractChannelIdFromUrl($url);
@@ -601,9 +762,20 @@ sub getChannelInfoFromUrl {
     } else {
         # No cache available - trigger async API call to populate cache
         # But don't wait for it, just return fallback for now
-        Plugins::SiriusXM::API->getChannels(undef, sub {
-            # Cache will be populated for next time
-        });
+        # Throttled so a failing proxy cannot cause repeated fetches
+        my $now = time();
+        if ($now - $lastChannelInfoFetch >= 30) {
+            $lastChannelInfoFetch = $now;
+            my $clientId = $client ? $client->id() : undef;
+            Plugins::SiriusXM::API->getChannels(undef, sub {
+                # Refresh the display once, and only if the channel data is now cached,
+                # otherwise the refresh would trigger another fetch.
+                return unless $clientId && $cache->get('siriusxm_channel_info');
+                my $c = Slim::Player::Client::getClient($clientId) || return;
+                $c->currentPlaylistUpdateTime(Time::HiRes::time());
+                Slim::Control::Request::notifyFromArray($c, ['playlist', 'newsong']);
+            });
+        }
     }
     
     # Fallback channel info if not found in cache    ----   May only get here if restarting from playlist.  BUt should not need this.
@@ -620,20 +792,18 @@ sub getChannelInfoFromUrl {
 # Provide metadata for the stream
 sub getMetadataFor {
     my ($class, $client, $url, undef, $song) = @_;
+#    $log->debug("getMetadataFor ENTER url=" . ($url // 'undef') . " song=" . ($song ? 'y' : 'n'));
+    $song ||= $client ? $client->playingSong() : undef;
 
-    $song ||= $client->playingSong();
-    return {} unless $song;
-
-    # Extract channel ID from the requested URL
     my $channel_id = $class->_extractChannelIdFromUrl($url);
     return {} unless $channel_id;
 
-    # Get basic channel info
-    my $channel_info = $class->getChannelInfoFromUrl($url);
+    my $channel_info = $class->getChannelInfoFromUrl($url, $client);
     return {} unless $channel_info;
 
+    my $currentSong = $client ? $client->playingSong() : undef;
+
     # Check if this URL/channel is currently being played by this client
-    my $currentSong = $client->playingSong();
     my $isCurrentTrack = 0;
     
     if ($currentSong) {
@@ -642,52 +812,50 @@ sub getMetadataFor {
         $isCurrentTrack = ($currentChannelId && $currentChannelId eq $channel_id);
     }
 
-    my $meta = {};
+    # Default to SXM channel info/artwork
+    my $meta = {
+        artist  => $channel_info->{name},
+        title   => $channel_info->{description} || '',
+        icon    => $channel_info->{icon},
+        cover   => $channel_info->{icon},
+        album   => 'SiriusXM',
+        bitrate => '',
+    };
 
-    # Only use external metadata (xmplaylist) for the currently playing track
+    # Only overlay external metadata (xmplaylist) for the currently playing track
     if ($isCurrentTrack && $prefs->get('enable_metadata')) {
-        # Check for cached channel metadata first
         my $cached_meta = $channelMetadata{$channel_id};
-        
-        # If no cached metadata, try song pluginData for backward compatibility
+
         if (!$cached_meta || !keys %$cached_meta) {
-            $cached_meta = $song->pluginData('xmplaylist_meta');
+            $cached_meta = $song && $song->pluginData('xmplaylist_meta');
         }
-        
-        # Use rich metadata if available
+
         if ($cached_meta && keys %$cached_meta) {
-            $meta->{title} = $cached_meta->{title} if $cached_meta->{title};
+            $meta->{title}  = $cached_meta->{title}  if $cached_meta->{title};
             $meta->{artist} = $cached_meta->{artist} if $cached_meta->{artist};
-            $meta->{cover} = $cached_meta->{cover} if $cached_meta->{cover};
-            $meta->{icon} = $cached_meta->{icon} if $cached_meta->{icon};
-            $meta->{album} = $cached_meta->{album} if $cached_meta->{album};
-            $meta->{bitrate} = '';
-            
-#            $log->debug("Using rich metadata for current track channel $channel_id: " . ($meta->{title} || 'Unknown'));
-        } else {
-            # Fall back to basic channel info for current track
-            $meta->{artist} = $channel_info->{name};
-            $meta->{title} = $channel_info->{description} || '';
-            $meta->{icon} = $channel_info->{icon};
-            $meta->{cover} = $channel_info->{icon};
-            $meta->{album} = 'SiriusXM';
-            $meta->{bitrate} = '';
-            
-#            $log->debug("Using basic channel info for current track channel $channel_id");
+            $meta->{album}  = $cached_meta->{album}  if $cached_meta->{album};
+            # Track artwork overrides channel artwork only when present
+            if ($cached_meta->{cover}) {
+                $meta->{cover} = $cached_meta->{cover};
+                $meta->{icon}  = $cached_meta->{icon} || $cached_meta->{cover};
+            }
         }
-    } else {
-        # For non-current tracks, only return basic channel artwork and info
-        $meta->{artist} = $channel_info->{name};
-        $meta->{title} = $channel_info->{description} || '';
-        $meta->{icon} = $channel_info->{icon};
-        $meta->{cover} = $channel_info->{icon};
-        $meta->{album} = 'SiriusXM';
-        $meta->{bitrate} = '';
-        
-#        $log->debug("Using channel artwork for non-current track channel $channel_id");
     }
 
     return $meta;
+}
+
+# Reset cached metadata so the default channel name/artwork is shown
+sub _resetChannelMetadata {
+    my ($class, $channel_id, $client) = @_;
+    return unless $channel_id;
+
+    delete $channelMetadata{$channel_id};
+
+    if ($client) {
+        my $song = $client->playingSong();
+        $song->pluginData('xmplaylist_meta', undef) if $song;
+    }
 }
 
 # Clear player states for channels different from the specified URL
@@ -719,6 +887,9 @@ sub _clearPlayerStatesForDifferentChannel {
         if ($client && $state->{timer}) {
            Slim::Utils::Timers::killTimers($client, \&_onMetadataTimer);
         }
+
+        $class->_resetChannelMetadata($existingChannelId, $client);
+        delete $channelMetadata{$newChannelId};
 
         # Remove the player state
         delete $playerStates{$clientId};
